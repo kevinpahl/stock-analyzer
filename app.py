@@ -11,15 +11,15 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-APP_VERSION = "6.8"
+APP_VERSION = "6.9"
 # Sizes of the other files in this release. Only used to explain a startup problem if an old copy was uploaded.
-EXPECTED_SIZES = {"analyzer.py": 14007, "backtest.py": 5320, "charts.py": 18501, "screener.py": 8873, "utils.py": 4601, "market.py": 20549, "accounts.py": 10648, "forecast.py": 10898, "sessions.py": 4028, "crypto.py": 12905, "breakout.py": 30022}
+EXPECTED_SIZES = {"analyzer.py": 14007, "backtest.py": 5320, "charts.py": 24885, "screener.py": 8873, "utils.py": 4601, "market.py": 20549, "accounts.py": 10648, "forecast.py": 10898, "sessions.py": 4028, "crypto.py": 12905, "breakout.py": 30022, "orderbook.py": 1656}
 st.set_page_config(page_title="Stock Analyzer", page_icon="📈", layout="wide", initial_sidebar_state="expanded")
 
 try:
     from analyzer import DEFAULT_WEIGHTS, add_indicators, analyze, signal_points, technical_score_series
     from backtest import run_backtest, split_metrics
-    from charts import (asia_lines, compare_chart, equity_chart, fan_chart, group_bars, intraday_chart, price_chart,
+    from charts import (asia_lines, compare_chart, depth_map, equity_chart, fan_chart, group_bars, intraday_chart, liquidity_map, price_chart,
                         regime_chart, session_timeline, trades_chart, volume_waterfall)
     from forecast import (HORIZONS, asia_bucket, asia_composite, asia_lead_table, cone, edge_text, live_lean,
                           model_forecast, range_for, vol_estimates, walk_forward)
@@ -28,6 +28,7 @@ try:
     from crypto import (CATEGORIES, CATEGORY_OF, COINS, CRYPTO_REGIME_WEIGHTS, NAME_OF, TOP_COINS, compute_crypto_pulse,
                         crypto_symbols)
     from market import GROUPS, GROUP_OF, REGIME_WEIGHTS, all_symbols, compute_pulse, flags, session_fraction, signal_label, symbol_stats
+    from orderbook import book_stats, fetch_book
     from breakout import CAT_WEIGHTS, fetch_many, scan as breakout_scan, setup_history
     from screener import ASSET_TYPES, MOVER_MODES, UNIVERSES, asset_type, download_history, get_universe, rank_movers
     from utils import (BAR_LABELS, LIVE_RANGES, ETF_FOR, INDEX_NAMES, INTERVALS, OVERVIEW, PRESETS, QUICK_PICKS, benchmark_for,
@@ -952,6 +953,57 @@ def live_chart(ticker: str, interval: str, rng: str, prepost: bool, ctype: str,
     st.caption(f"{len(cdf)} {eff} bars · last bar {last_bar}. Moving averages are measured in bars. " + note)
 
 
+def liquidity_panel(ticker: str, view: str, lint: str, lrng: str, prepost: bool, record: bool):
+    """Bookmap-style panel under the Analyze chart. Auto-refreshes."""
+    st.markdown("### Liquidity map")
+    if view != "Live":
+        st.info("The liquidity map follows the **Live** view. Switch View to Live and pick a range and bar size "
+                "(1 to 30 minute bars show the most detail).")
+        return
+    period, eff, _ = live_params(lint, lrng)
+    df = load_intraday(ticker, eff, period, prepost)
+    if df.empty or len(df) < 5 or float(df["Volume"].fillna(0).sum()) <= 0:
+        st.info("No intraday volume is available for this symbol right now (market closed, or this symbol has no "
+                "volume data), so there is nothing to map.")
+    else:
+        show_chart(liquidity_map(df, ticker, daily=eff == "1d", bins=45 if st.session_state.get("compact") else 70))
+        st.caption("**How to read it:** brighter bands are prices where lots of volume traded. Price tends to find "
+                   "support or resistance at those levels, and moves through thin (dark) zones quickly. Circles mark "
+                   "bars with unusually heavy volume (green = closed up, red = closed down). The dotted line is the "
+                   "most-traded price in view. This is *traded* volume from the bars, not resting orders: Yahoo "
+                   "doesn't provide an order book, and free order books for stocks don't exist.")
+    if not is_crypto(ticker):
+        return
+    st.markdown("#### Live order book (resting orders)")
+    hist = st.session_state.setdefault("ob_hist", {}).setdefault(ticker, [])
+    snap = fetch_book(ticker) if (record or not hist) else None
+    if snap is not None:
+        hist.append(snap)
+        del hist[:-240]
+    if not hist:
+        st.info(f"Couldn't read a live order book for {ticker} from Coinbase (the coin may not be listed there, or "
+                "the connection failed).")
+        return
+    s = book_stats(hist[-1])
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Best bid / ask", f"{fmt_price(s['bid'])} / {fmt_price(s['ask'])}")
+    k2.metric("Spread", f"{s['spread_pct']:.3f}%")
+    k3.metric("Bids vs asks (visible)", f"{s['imbalance']:.0f}% bids",
+              help="Dollar size of buy orders vs sell orders in the visible book. Above 50% means more buyers "
+                   "waiting than sellers, a mild tailwind. Big orders can be pulled at any time.")
+    k4.metric("Snapshots", f"{len(hist)}")
+    if len(hist) >= 3:
+        show_chart(depth_map(hist, ticker))
+    else:
+        st.caption("Collecting snapshots… the map fills in as the page stays open and refreshes.")
+    st.caption(f"Source: Coinbase public order book (top ~{len(hist[-1]['bids'])} price levels each side, about "
+               f"{s['span_pct']:.2f}% of price wide). A new snapshot is taken about every 10 seconds while this page "
+               "is open and recording; history before you opened it isn't available. Large resting orders can be "
+               "cancelled before they trade, so treat them as hints.")
+    if st.button("Clear recorded snapshots", key="ob_clear"):
+        st.session_state["ob_hist"][ticker] = []
+
+
 def history_view(ticker: str, daily: pd.DataFrame, idx: bool, ctype: str, rng: str, interval: str,
                  overlays: list, panels: list, signals=None):
     first_date, last_date = daily.index[0], daily.index[-1]
@@ -1048,6 +1100,11 @@ def render_analyze(ticker: str, weights: dict):
     prepost = (o3.checkbox("Extended hours", value=False, key="ext")
                if view == "Live" and not is_crypto(ticker) else False)
 
+    l1, l2 = st.columns([3, 4])
+    show_liq = l1.checkbox("Liquidity map (Bookmap-style)", value=False, key="liqmap",
+                           help="Heatmap of where trading happened, plus a live order book for coins.")
+    ob_rec = (l2.checkbox("Record the live order book every 10 seconds", value=True, key="ob_rec")
+              if show_liq and is_crypto(ticker) else False)
     show_arrows = o4.checkbox("Buy/sell arrows", value=True, key="arrows",
                               help="Green up arrow: the technical score moved into Buy territory. Red down arrow: Sell.")
     signals = None
@@ -1085,6 +1142,10 @@ def render_analyze(ticker: str, weights: dict):
                        f"false signals. Not financial advice.")
         else:
             st.caption("No buy/sell arrows yet: the technical score hasn't held in Buy or Sell territory for this symbol.")
+
+    if show_liq:
+        refreshing(liquidity_panel, every=10 if ob_rec else (REFRESH_SECS or None))(
+            ticker, view, lint if view == "Live" else "", lrng if view == "Live" else "", prepost, ob_rec)
 
     st.markdown("### Why this signal")
     refreshing(why_table)(ticker, weights)

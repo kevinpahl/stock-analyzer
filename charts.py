@@ -331,3 +331,106 @@ def compare_chart(series: dict, scale: str = "% change", breaks: str = "daily", 
         if breaks == "us" and intraday:
             rb.append(dict(bounds=[20, 4] if prepost else [16, 9.5], pattern="hour"))
     return _style(fig, height, rb)
+
+
+# ---------------------------------------------------------------------------------------------
+# Liquidity map (Bookmap-style)
+# ---------------------------------------------------------------------------------------------
+HEAT = [[0.0, "rgba(37,99,235,0.00)"], [0.12, "rgba(37,99,235,0.22)"], [0.40, "rgba(14,165,233,0.55)"],
+        [0.70, "rgba(245,158,11,0.80)"], [1.0, "rgba(220,38,38,0.95)"]]
+
+
+def _tick_labels(idx: pd.DatetimeIndex, daily: bool, n: int = 8):
+    pos = np.unique(np.linspace(0, len(idx) - 1, min(n, len(idx))).astype(int))
+    multi_day = (idx[-1].normalize() != idx[0].normalize())
+    fmt = "%b %d" if daily else ("%b %d %H:%M" if multi_day else "%H:%M")
+    return list(pos), [idx[p].strftime(fmt) for p in pos]
+
+
+def volume_heatmap_matrix(df: pd.DataFrame, bins: int = 70):
+    """Spread each bar's volume evenly over the prices it traded between its low and high.
+    Returns (matrix[price_bin, bar], bin_centres)."""
+    lo, hi = float(df["Low"].min()), float(df["High"].max())
+    pad = (hi - lo) * 0.03 or hi * 0.001
+    edges = np.linspace(lo - pad, hi + pad, bins + 1)
+    centres = (edges[:-1] + edges[1:]) / 2
+    z = np.zeros((bins, len(df)))
+    lows, highs, vols = df["Low"].to_numpy(float), df["High"].to_numpy(float), df["Volume"].fillna(0).to_numpy(float)
+    for j in range(len(df)):
+        a = int(np.clip(np.searchsorted(edges, lows[j], side="right") - 1, 0, bins - 1))
+        b = int(np.clip(np.searchsorted(edges, highs[j], side="right") - 1, 0, bins - 1))
+        z[a:b + 1, j] = vols[j] / (b - a + 1)
+    return z, centres
+
+
+def liquidity_map(df: pd.DataFrame, name: str = "", daily: bool = False, bins: int = 70, height: int = 470) -> go.Figure:
+    """Heatmap of where trading happened (price vs time) with the price line and big-volume bubbles on top.
+    This is *traded* volume from the bars, not resting orders (Yahoo has no order book)."""
+    d = df.dropna(subset=["Close"])
+    z, centres = volume_heatmap_matrix(d, bins)
+    x = np.arange(len(d))
+    zs = np.sqrt(z)                                    # compress so one huge bar doesn't wash everything out
+    fig = go.Figure()
+    fig.add_trace(go.Heatmap(z=zs, x=x, y=centres, colorscale=HEAT, showscale=False, hoverinfo="skip",
+                             zsmooth=False))
+    fig.add_trace(go.Scatter(x=x, y=d["Close"], mode="lines", name="Price", line=dict(color="#64748b", width=1.6),
+                             customdata=[f"{t:%b %d %H:%M}" for t in d.index],
+                             hovertemplate="%{customdata}<br>Close %{y:,.2f}<extra></extra>"))
+    vol = d["Volume"].fillna(0)
+    if vol.sum() > 0:
+        base = vol.rolling(30, min_periods=5).median().replace(0, np.nan)
+        rel = (vol / base).fillna(0)
+        big = rel >= 2.5
+        if big.any():
+            up = (d["Close"] >= d["Open"]).to_numpy()
+            sz = np.clip(np.sqrt(rel[big].to_numpy()) * 6, 8, 30)
+            fig.add_trace(go.Scatter(
+                x=x[big.to_numpy()], y=d["Close"][big], mode="markers", name="Big-volume bar",
+                marker=dict(size=sz, color=[UP if u else DOWN for u in up[big.to_numpy()]], opacity=0.55,
+                            line=dict(color="white", width=1)),
+                customdata=np.c_[rel[big].to_numpy()], hovertemplate="Volume %{customdata[0]:.1f}x normal<extra></extra>"))
+        poc = float(centres[int(np.argmax(z.sum(axis=1)))])
+        fig.add_hline(y=poc, line=dict(color=BLUE, width=1, dash="dot"),
+                      annotation_text=f"Most traded price {poc:,.2f}", annotation_position="top left",
+                      annotation_font_size=11)
+    tv, tt = _tick_labels(d.index, daily)
+    fig.update_xaxes(tickmode="array", tickvals=tv, ticktext=tt, showgrid=False, range=[-0.5, len(d) - 0.5])
+    fig.update_yaxes(gridcolor=GRID, zeroline=False, range=[centres[0], centres[-1]])
+    fig.update_layout(height=height, margin=dict(l=8, r=8, t=34, b=8), hovermode="x",
+                      title=dict(text=f"<b>{name} liquidity map</b>" if name else None, x=0.01, font=dict(size=14)),
+                      legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
+                      xaxis_rangeslider_visible=False)
+    return fig
+
+
+def depth_map(snaps: list, name: str = "", bins: int = 60, height: int = 420) -> go.Figure:
+    """Order-book depth over time. Each snapshot is {'t': Timestamp, 'bids': [[price, size], ...],
+    'asks': [[price, size], ...]}; intensity = resting size (in dollars) at that price."""
+    allp = np.concatenate([np.array(s["bids"])[:, 0] for s in snaps] + [np.array(s["asks"])[:, 0] for s in snaps])
+    lo, hi = float(allp.min()), float(allp.max())
+    edges = np.linspace(lo, hi, bins + 1)
+    centres = (edges[:-1] + edges[1:]) / 2
+    z = np.zeros((bins, len(snaps)))
+    mid = []
+    for j, s in enumerate(snaps):
+        for side in ("bids", "asks"):
+            arr = np.array(s[side], float)
+            ix = np.clip(np.searchsorted(edges, arr[:, 0], side="right") - 1, 0, bins - 1)
+            np.add.at(z[:, j], ix, arr[:, 0] * arr[:, 1])
+        mid.append((float(s["bids"][0][0]) + float(s["asks"][0][0])) / 2)
+    x = np.arange(len(snaps))
+    fig = go.Figure(go.Heatmap(z=np.sqrt(z), x=x, y=centres, colorscale=HEAT, showscale=False, hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=x, y=mid, mode="lines+markers" if len(snaps) < 40 else "lines", name="Mid price",
+                             line=dict(color="#64748b", width=1.6), marker=dict(size=4),
+                             customdata=[f"{s['t']:%H:%M:%S}" for s in snaps],
+                             hovertemplate="%{customdata}<br>Mid %{y:,.2f}<extra></extra>"))
+    n = len(snaps)
+    pos = np.unique(np.linspace(0, n - 1, min(7, n)).astype(int))
+    fig.update_xaxes(tickmode="array", tickvals=list(pos), ticktext=[f"{snaps[p]['t']:%H:%M:%S}" for p in pos],
+                     showgrid=False, range=[-0.5, max(n - 0.5, 0.5)])
+    fig.update_yaxes(gridcolor=GRID, zeroline=False, range=[lo, hi])
+    fig.update_layout(height=height, margin=dict(l=8, r=8, t=34, b=8), hovermode="x",
+                      title=dict(text=f"<b>{name} order-book depth</b>" if name else None, x=0.01, font=dict(size=14)),
+                      legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
+                      xaxis_rangeslider_visible=False)
+    return fig

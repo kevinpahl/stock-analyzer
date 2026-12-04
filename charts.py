@@ -434,3 +434,67 @@ def depth_map(snaps: list, name: str = "", bins: int = 60, height: int = 420) ->
                       legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
                       xaxis_rangeslider_visible=False)
     return fig
+
+
+# ---------------------------------------------------------------------------------------------
+# SMA 9 / SMA 20 crossover forecast + liquidity outlook
+# ---------------------------------------------------------------------------------------------
+def crossover_chart(df: pd.DataFrame, fc: dict, lf: dict | None, name: str = "", fast: int = 9, slow: int = 20,
+                    daily: bool = False, tail: int = 70, height: int = 520) -> go.Figure:
+    """Recent bars with both averages, their simulated continuation (dashed), the expected crossing window,
+    and below it volume with the projected volume for the same bars."""
+    d = df.dropna(subset=["Close"])
+    f_all, s_all = d["Close"].rolling(fast).mean(), d["Close"].rolling(slow).mean()
+    n = min(tail, len(d))
+    h = len(fc["pf_med"])
+    xh = np.arange(n)
+    xf = np.arange(n - 1, n + h)                      # future x, starting at the last real bar so lines connect
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3], vertical_spacing=0.04)
+    # price fan (10th to 90th percentile of simulated closes)
+    fig.add_trace(go.Scatter(x=xf, y=np.r_[d["Close"].iloc[-1], fc["p90"]], mode="lines", line=dict(width=0),
+                             hoverinfo="skip", showlegend=False), row=1, col=1)
+    fig.add_trace(go.Scatter(x=xf, y=np.r_[d["Close"].iloc[-1], fc["p10"]], mode="lines", line=dict(width=0),
+                             fill="tonexty", fillcolor="rgba(148,163,184,0.18)", name="Likely price range (10–90%)",
+                             hoverinfo="skip"), row=1, col=1)
+    fig.add_trace(go.Scatter(x=xh, y=d["Close"].iloc[-n:], mode="lines", name="Close",
+                             line=dict(color="#64748b", width=1.4)), row=1, col=1)
+    fig.add_trace(go.Scatter(x=xh, y=f_all.iloc[-n:], mode="lines", name=f"SMA {fast}",
+                             line=dict(color="#f59e0b", width=2)), row=1, col=1)
+    fig.add_trace(go.Scatter(x=xh, y=s_all.iloc[-n:], mode="lines", name=f"SMA {slow}",
+                             line=dict(color="#2563eb", width=2)), row=1, col=1)
+    fig.add_trace(go.Scatter(x=xf, y=np.r_[f_all.iloc[-1], fc["pf_med"]], mode="lines", name=f"SMA {fast} (projected)",
+                             line=dict(color="#f59e0b", width=2, dash="dash")), row=1, col=1)
+    fig.add_trace(go.Scatter(x=xf, y=np.r_[s_all.iloc[-1], fc["ps_med"]], mode="lines", name=f"SMA {slow} (projected)",
+                             line=dict(color="#2563eb", width=2, dash="dash")), row=1, col=1)
+    if fc.get("median"):
+        x0, x1 = n - 1 + fc["q25"], n - 1 + fc["q75"]
+        fig.add_vrect(x0=x0, x1=x1, fillcolor="rgba(245,158,11,0.15)", line_width=0, row=1, col=1)
+        fig.add_vline(x=n - 1 + fc["median"], line=dict(color="#dc2626" if fc["bias"] == "bearish" else "#16a34a",
+                                                         width=1.5, dash="dot"), row=1, col=1,
+                      annotation_text=f"{fc['kind']} (typical)", annotation_position="top", annotation_font_size=11)
+    fig.add_vline(x=n - 1, line=dict(color="rgba(128,128,128,0.5)", width=1), row=1, col=1)
+
+    # volume + projected volume
+    vol = d["Volume"].fillna(0)
+    if vol.sum() > 0:
+        up = (d["Close"] >= d["Close"].shift(1)).iloc[-n:]
+        fig.add_trace(go.Bar(x=xh, y=vol.iloc[-n:], name="Volume", marker_color=[UP if u else DOWN for u in up],
+                             opacity=0.55), row=2, col=1)
+        if lf and lf.get("ok"):
+            m = min(h, len(lf["forecast"]))
+            fig.add_trace(go.Bar(x=np.arange(n, n + m), y=lf["forecast"][:m], name="Volume (projected)",
+                                 marker_color="rgba(14,165,233,0.65)"), row=2, col=1)
+            fig.add_hline(y=lf["base"], line=dict(color="#64748b", width=1, dash="dot"), row=2, col=1,
+                          annotation_text="last-20-bar average", annotation_position="top left", annotation_font_size=10)
+    fmt = "%b %d" if daily else ("%b %d %H:%M" if d.index[-n].normalize() != d.index[-1].normalize() else "%H:%M")
+    pos = list(np.unique(np.linspace(0, n - 1, 6).astype(int)))
+    tv = pos + [n - 1 + k for k in range(5, h + 1, 5)]
+    tt = [d.index[-n:][p].strftime(fmt) for p in pos] + [f"+{k}" for k in range(5, h + 1, 5)]
+    fig.update_xaxes(tickmode="array", tickvals=tv, ticktext=tt, showgrid=False, range=[-0.5, n + h - 0.5])
+    fig.update_yaxes(gridcolor=GRID, zeroline=False)
+    fig.update_layout(height=height, margin=dict(l=8, r=8, t=34, b=8), hovermode="x unified", bargap=0.1,
+                      title=dict(text=f"<b>{name} SMA {fast}/{slow} crossover forecast</b>" if name else None,
+                                 x=0.01, font=dict(size=14)),
+                      legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1, font=dict(size=11)),
+                      xaxis_rangeslider_visible=False)
+    return fig

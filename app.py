@@ -11,15 +11,15 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-APP_VERSION = "6.9"
+APP_VERSION = "7.0"
 # Sizes of the other files in this release. Only used to explain a startup problem if an old copy was uploaded.
-EXPECTED_SIZES = {"analyzer.py": 14007, "backtest.py": 5320, "charts.py": 24885, "screener.py": 8873, "utils.py": 4601, "market.py": 20549, "accounts.py": 10648, "forecast.py": 10898, "sessions.py": 4028, "crypto.py": 12905, "breakout.py": 30022, "orderbook.py": 1656}
+EXPECTED_SIZES = {"analyzer.py": 14007, "backtest.py": 5320, "charts.py": 29773, "screener.py": 8873, "utils.py": 4601, "market.py": 20549, "accounts.py": 10648, "forecast.py": 10898, "sessions.py": 4028, "crypto.py": 12905, "breakout.py": 30022, "orderbook.py": 1656, "crossover.py": 7491}
 st.set_page_config(page_title="Stock Analyzer", page_icon="📈", layout="wide", initial_sidebar_state="expanded")
 
 try:
     from analyzer import DEFAULT_WEIGHTS, add_indicators, analyze, signal_points, technical_score_series
     from backtest import run_backtest, split_metrics
-    from charts import (asia_lines, compare_chart, depth_map, equity_chart, fan_chart, group_bars, intraday_chart, liquidity_map, price_chart,
+    from charts import (asia_lines, compare_chart, crossover_chart, depth_map, equity_chart, fan_chart, group_bars, intraday_chart, liquidity_map, price_chart,
                         regime_chart, session_timeline, trades_chart, volume_waterfall)
     from forecast import (HORIZONS, asia_bucket, asia_composite, asia_lead_table, cone, edge_text, live_lean,
                           model_forecast, range_for, vol_estimates, walk_forward)
@@ -28,6 +28,7 @@ try:
     from crypto import (CATEGORIES, CATEGORY_OF, COINS, CRYPTO_REGIME_WEIGHTS, NAME_OF, TOP_COINS, compute_crypto_pulse,
                         crypto_symbols)
     from market import GROUPS, GROUP_OF, REGIME_WEIGHTS, all_symbols, compute_pulse, flags, session_fraction, signal_label, symbol_stats
+    from crossover import cross_forecast, depth_trend, liquidity_forecast
     from orderbook import book_stats, fetch_book
     from breakout import CAT_WEIGHTS, fetch_many, scan as breakout_scan, setup_history
     from screener import ASSET_TYPES, MOVER_MODES, UNIVERSES, asset_type, download_history, get_universe, rank_movers
@@ -1004,6 +1005,84 @@ def liquidity_panel(ticker: str, view: str, lint: str, lrng: str, prepost: bool,
         st.session_state["ob_hist"][ticker] = []
 
 
+def _bar_time(eff: str, bars: float) -> str:
+    """Rough clock time for a number of bars (trading time for stocks), e.g. '≈ 35 min'."""
+    mins = {"1m": 1, "2m": 2, "5m": 5, "15m": 15, "30m": 30, "60m": 60, "1h": 60}.get(eff)
+    if mins is None:
+        return ""
+    t = bars * mins
+    return f" (≈ {t:.0f} min)" if t < 120 else f" (≈ {t / 60:.1f} h)"
+
+
+def crossover_panel(ticker: str, view: str, lint: str, lrng: str, prepost: bool, interval: str, horizon: int):
+    """SMA 9 / SMA 20 crossover forecast and liquidity outlook under the Analyze chart."""
+    st.markdown("### SMA 9 / SMA 20 crossover forecast")
+    if view == "Live":
+        period, eff, _ = live_params(lint, lrng)
+        df = load_intraday(ticker, eff, period, prepost)
+        daily = eff == "1d"
+        unit = "day" if daily else "bar"
+    else:
+        eff = "1d"
+        df = resample_ohlcv(get_daily(ticker), interval)
+        daily = True
+        unit = {"Daily": "day", "Weekly": "week", "Monthly": "month", "Quarterly": "quarter"}.get(interval, "bar")
+    if df.empty or len(df) < 60:
+        st.info("Not enough bars for a forecast yet. Pick a longer range or a finer bar size (the forecast needs "
+                "about 60 bars).")
+        return
+    fc = cross_forecast(df, 9, 20, horizon)
+    if not fc.get("ok"):
+        st.info(fc.get("why", "No forecast available."))
+        return
+    lf = liquidity_forecast(df, horizon, daily)
+    state = f"SMA 9 is {abs(fc['gap_pct']):.2f}% {fc['state']} SMA 20"
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Next crossing", fc["kind"], state, delta_color="off")
+    if fc["median"]:
+        when = f"~{fc['median']:.0f} {unit}s{_bar_time(eff, fc['median'])}"
+        rng_txt = f"likely {fc['q25']:.0f} to {fc['q75']:.0f}"
+    else:
+        when, rng_txt = "Not within range", f"nothing crossed in {horizon} {unit}s"
+    k2.metric("Typical timing", when, rng_txt, delta_color="off")
+    k3.metric(f"Chance within {horizon} {unit}s", f"{fc['prob']:.0f}%",
+              "gap closing" if fc.get("closing") else "gap widening" if fc.get("closing") is False else None,
+              delta_color="off")
+    if lf.get("ok"):
+        k4.metric("Liquidity outlook", lf["label"], f"{lf['change']:+.0f}% vs last 20 {unit}s",
+                  delta_color="normal" if lf["label"] == "Uptick" else "inverse" if lf["label"] == "Downtick" else "off",
+                  help="Expected volume over the next ~10 bars compared with the average of the last 20.")
+    else:
+        k4.metric("Liquidity outlook", "n/a", lf.get("why", ""), delta_color="off")
+    if fc.get("trigger"):
+        tp = fc["trigger"]
+        st.markdown(f"**Trigger level:** a close at **{fmt_price(tp)}** ({tp / fc['last'] - 1:+.1%} from the last "
+                    f"price) would put SMA 9 level with SMA 20 on the next {unit}.")
+    show_chart(crossover_chart(df, fc, lf, ticker, 9, 20, daily))
+    h = fc["history"]
+    bits = []
+    for key, nm in (("golden", "golden crosses"), ("death", "death crosses")):
+        r = h[key]
+        if r["n_scored"] >= 3 and r["hit"] is not None:
+            bits.append(f"{r['n']} past {nm}: price moved the expected way {h['ahead']} {unit}s later "
+                        f"{r['hit']:.0f}% of the time (average {r['avg']:+.1f}%)")
+    st.caption(
+        "**How this is made:** thousands of possible price paths are simulated from this symbol's own recent moves "
+        "(with the recent trend damped), and the chart shows the typical SMA 9 and SMA 20 over those paths (dashed), "
+        "the likely price range (grey band) and when the crossing usually lands (dotted line, orange = middle half of "
+        "outcomes). It's a scenario, not a prediction. Moving-average crossings lag the price and give many false "
+        "signals in sideways markets. "
+        + (("**This symbol's own record:** " + "; ".join(bits) + ". ") if bits else "")
+        + ("Projected volume (blue bars) follows this symbol's usual intraday rhythm, scaled to today's level."
+           if lf.get("ok") and lf["method"] == "rhythm" else
+           "Projected volume (blue bars) follows the recent volume trend." if lf.get("ok") else ""))
+    if is_crypto(ticker):
+        dt = depth_trend(st.session_state.get("ob_hist", {}).get(ticker))
+        if dt:
+            st.caption(f"**Resting order-book liquidity ({dt['n']} recorded snapshots):** {dt['label'].lower()}, "
+                       f"{dt['change']:+.0f}% since recording began; bids went from {dt['bid_share_from']:.0f}% to "
+                       f"{dt['bid_share_to']:.0f}% of visible size. Turn on the Liquidity map to record more.")
+
 def history_view(ticker: str, daily: pd.DataFrame, idx: bool, ctype: str, rng: str, interval: str,
                  overlays: list, panels: list, signals=None):
     first_date, last_date = daily.index[0], daily.index[-1]
@@ -1100,11 +1179,15 @@ def render_analyze(ticker: str, weights: dict):
     prepost = (o3.checkbox("Extended hours", value=False, key="ext")
                if view == "Live" and not is_crypto(ticker) else False)
 
-    l1, l2 = st.columns([3, 4])
+    l1, l2, l3 = st.columns([3, 4, 3])
     show_liq = l1.checkbox("Liquidity map (Bookmap-style)", value=False, key="liqmap",
                            help="Heatmap of where trading happened, plus a live order book for coins.")
     ob_rec = (l2.checkbox("Record the live order book every 10 seconds", value=True, key="ob_rec")
               if show_liq and is_crypto(ticker) else False)
+    show_xfc = l3.checkbox("Forecast SMA 9/20 crossing + liquidity", value=False, key="xfc",
+                           help="Simulates when SMA 9 and SMA 20 are likely to cross next and whether volume is "
+                                "expected to pick up or fade.")
+    xfc_h = l3.slider("Look ahead (bars)", 10, 60, 30, 5, key="xfc_h") if show_xfc else 30
     show_arrows = o4.checkbox("Buy/sell arrows", value=True, key="arrows",
                               help="Green up arrow: the technical score moved into Buy territory. Red down arrow: Sell.")
     signals = None
@@ -1146,6 +1229,10 @@ def render_analyze(ticker: str, weights: dict):
     if show_liq:
         refreshing(liquidity_panel, every=10 if ob_rec else (REFRESH_SECS or None))(
             ticker, view, lint if view == "Live" else "", lrng if view == "Live" else "", prepost, ob_rec)
+
+    if show_xfc:
+        refreshing(crossover_panel)(ticker, view, lint if view == "Live" else "", lrng if view == "Live" else "",
+                                    prepost, interval if view != "Live" else "", xfc_h)
 
     st.markdown("### Why this signal")
     refreshing(why_table)(ticker, weights)
